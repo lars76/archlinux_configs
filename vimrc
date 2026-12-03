@@ -17,10 +17,9 @@ if !empty(glob('~/.vim/autoload/plug.vim'))
 
   " --- Core & Appearance (Load on Startup) ---
   Plug 'tpope/vim-sensible'              " A collection of sensible default settings.
-  Plug 'sheerun/vim-polyglot'             " A huge collection of language syntax packs.
+  Plug 'vim-polyglot/vim-polyglot'        " A huge collection of language syntax packs.
   Plug 'vim-airline/vim-airline'          " Advanced status line.
-  Plug 'vim-airline/vim-airline-themes'   " Themes for the status line.
-  Plug 'jiangmiao/auto-pairs'            " Auto-close brackets and quotes.
+  Plug 'cohama/lexima.vim'               " Auto-close brackets and quotes.
   Plug 'catppuccin/vim', { 'as': 'catppuccin' }  " Catppuccin colorscheme (mocha).
   Plug 'airblade/vim-gitgutter'          " Git diff signs — loads eagerly so signs appear automatically.
 
@@ -70,6 +69,7 @@ set mouse=a             " Enable mouse support in all modes.
 set cursorline          " Highlight the current line.
 set hidden              " Switch away from a modified buffer without saving first.
 set scrolloff=8         " Keep 8 lines of context above/below the cursor.
+autocmd VimEnter * set scrolloff=8
 set splitbelow          " Open horizontal splits below the current window,
 set splitright          " and vertical splits to the right.
 set updatetime=100      " Snappier CursorHold → responsive vim-gitgutter signs.

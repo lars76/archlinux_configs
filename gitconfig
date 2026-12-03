@@ -3,7 +3,6 @@
 
 [core]
 	pager = delta
-	fsmonitor = false
 	untrackedCache = true
 
 [interactive]
@@ -14,18 +13,16 @@
 	navigate = true
 	line-numbers = true
 	hyperlinks = true
-	true-color = auto
 	tabs = 4
 	keep-plus-minus-markers = true
 	max-line-length = 1024
-	wrap-max-lines = 2
 
 [delta "catppuccin-mocha"]
 	dark = true
 	syntax-theme = Catppuccin Mocha
 	blame-palette = "#1e1e2e #181825 #11111b #313244 #45475a"
 	commit-decoration-style = "#6c7086" bold box ul
-	file-decoration-style = "#6c7086"
+	file-decoration-style = none
 	file-style = "#cdd6f4"
 	hunk-header-decoration-style = "#6c7086" box ul
 	hunk-header-file-style = bold
@@ -46,7 +43,6 @@
 	algorithm = histogram
 	colorMoved = default
 	mnemonicPrefix = true
-	renames = true
 
 [merge]
 	conflictStyle = zdiff3

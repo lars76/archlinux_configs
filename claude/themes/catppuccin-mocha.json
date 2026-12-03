@@ -4,6 +4,9 @@
   "overrides": {
     "claude": "#cba6f7",
     "claudeShimmer": "#b4befe",
+    "composerSidebarBackground": "#181825",
+    "effortUltra": "#f5c2e7",
+    "autoAcceptShimmer": "#94e2d5",
     "text": "#cdd6f4",
     "inverseText": "#1e1e2e",
     "inactive": "#7f849c",

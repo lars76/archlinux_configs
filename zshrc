@@ -7,7 +7,7 @@
 # Required: zsh 5.0+
 # Recommended plugins: zsh-syntax-highlighting, zsh-autosuggestions,
 #                      zsh-history-substring-search, zsh-completions
-# Optional tools: eza/exa, bat, fastfetch, git, unrar, p7zip
+# Optional tools: eza, bat, fastfetch, git, unrar, p7zip
 
 # §1. ENVIRONMENT VARIABLES
 # -------------------------------------------------------------------
@@ -38,14 +38,12 @@ export PIP_REQUIRE_VIRTUALENV=true
 # Initialize plugin/completion arrays.
 typeset -a _plugin_dirs=() _completion_dirs=()
 
-if [[ "$(uname -s)" == "Darwin" ]]; then
+if [[ $OSTYPE == darwin* ]]; then
   ZSH_OS="macOS"
   # Silence Homebrew's "Hide these hints with HOMEBREW_NO_ENV_HINTS=1" spam.
   export HOMEBREW_NO_ENV_HINTS=1
   # Try to detect Homebrew prefix.
-  if command -v brew >/dev/null 2>&1; then
-    BREW_PREFIX=$(brew --prefix 2>/dev/null)
-  fi
+  BREW_PREFIX=$HOMEBREW_PREFIX
   # Fallback to common locations.
   if [[ -z "$BREW_PREFIX" ]]; then
     for prefix in "/opt/homebrew" "/usr/local"; do
@@ -55,7 +53,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     done
   fi
   # Apply Homebrew environment (sets PATH, MANPATH, etc.).
-  if [[ -n "$BREW_PREFIX" && -x "${BREW_PREFIX}/bin/brew" ]]; then
+  if [[ -z "$HOMEBREW_PREFIX" && -n "$BREW_PREFIX" && -x "${BREW_PREFIX}/bin/brew" ]]; then
     eval "$(${BREW_PREFIX}/bin/brew shellenv 2>/dev/null)"
   fi
   # Add Homebrew and local paths.
@@ -99,8 +97,8 @@ setopt PROMPT_SUBST
 autoload -Uz colors && colors
 
 export HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
-if ! mkdir -p "$(dirname -- "${HISTFILE}")" 2>/dev/null; then
-  echo "Warning: Could not create history directory at $(dirname -- "${HISTFILE}")" >&2
+if ! mkdir -p "${HISTFILE:h}" 2>/dev/null; then
+  echo "Warning: Could not create history directory at ${HISTFILE:h}" >&2
 fi
 
 HISTSIZE=50000
@@ -301,11 +299,12 @@ fi
 # uv shell completions, cached: uv is spawned only when its binary is newer than
 # the cache, not on every startup (keeps startup fast).
 if command -v uv >/dev/null 2>&1; then
-  _uv_comp="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/uv-completion.zsh"
+  _uv_comp="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/functions/_uv"
   if [[ ! -f "$_uv_comp" || "${commands[uv]}" -nt "$_uv_comp" ]]; then
     mkdir -p "${_uv_comp:h}" && uv generate-shell-completion zsh >| "$_uv_comp" 2>/dev/null
   fi
-  source "$_uv_comp" 2>/dev/null
+  fpath=("${_uv_comp:h}" $fpath)
+  autoload -Uz _uv && compdef _uv uv
   unset _uv_comp
 fi
 
@@ -313,6 +312,8 @@ fi
 # on entry and unload it on exit, so an activated venv never leaks into an
 # unrelated directory). Inert until `direnv` is installed and a .envrc exists.
 command -v direnv >/dev/null 2>&1 && eval "$(direnv hook zsh)"
+
+command -v zoxide >/dev/null 2>&1 && eval "$(zoxide init zsh)"
 
 if command -v fd >/dev/null 2>&1; then
   export FZF_DEFAULT_COMMAND='fd --type f --hidden --exclude .git'
@@ -526,13 +527,10 @@ RPROMPT=''
 
 # §7. ALIASES & SHELL FUNCTIONS
 # -------------------------------------------------------------------
-# eza/exa with fallbacks.
+# eza with a plain ls fallback.
 if command -v eza >/dev/null 2>&1; then
   alias ls='eza --color=always --group-directories-first'
-  alias la='eza -la'; alias ll='eza -l'; alias lt='eza --tree'; alias l='eza -F'
-elif command -v exa >/dev/null 2>&1; then
-  alias ls='exa --color=always --group-directories-first'
-  alias la='exa -la'; alias ll='exa -l'; alias lt='exa --tree'; alias l='exa -F'
+  alias la='eza -la'; alias ll='eza -l'; alias lt='eza --tree'; alias l='eza --classify=auto'
 else
   [[ "$ZSH_OS" == "macOS" ]] && alias ls='ls -G' || alias ls='ls --color=auto'
   alias la='ls -la'; alias ll='ls -l'; alias l='ls -F'
@@ -652,8 +650,6 @@ WORDCHARS=${WORDCHARS/\/}
 # -------------------------------------------------------------------
 if command -v fastfetch >/dev/null 2>&1; then
   fastfetch --config none --logo small --structure "Title:Separator:OS:Host:Kernel:Uptime:Memory:Disk"
-elif command -v neofetch >/dev/null 2>&1; then
-  neofetch --config off --ascii_distro small
 else
   echo "Welcome, $(whoami)!"
 fi
@@ -663,7 +659,7 @@ zsh_health() {
   echo "OS: $ZSH_OS, Shell: Zsh $ZSH_VERSION"
   if (( ${#_loaded_plugins[@]} )); then echo "Loaded plugins: ${(k)_loaded_plugins}";
   else echo "Loaded plugins: None"; fi
-  for tool in git eza exa bat; do
+  for tool in git eza bat; do
     echo -n "$tool: "; command -v "$tool" >/dev/null 2>&1 && echo "✓ found" || echo "✗ not found"
   done
   echo "--------------------------------------"
@@ -728,14 +724,7 @@ fi
 # search still honours filter_mode_shell_up_key_binding /
 # search_mode_shell_up_key_binding, since it runs atuin's own up-search widget.
 if command -v atuin >/dev/null 2>&1; then
-  # --disable-ai stops atuin >= 18.13 binding '?' (on an empty line) to its AI
-  # UI, which needs an atuin account. That flag shipped with the feature itself,
-  # so an atuin old enough to reject it never binds '?' in the first place —
-  # hence the plain retry rather than a version check.
-  _atuin_init=$(atuin init zsh --disable-up-arrow --disable-ai 2>/dev/null) ||
-    _atuin_init=$(atuin init zsh --disable-up-arrow)
-  eval "$_atuin_init"
-  unset _atuin_init
+  eval "$(atuin init zsh --disable-up-arrow)"
 
   _atuin_up_or_search() {
     if [[ $LASTWIDGET == _atuin_up_or_search && -n $_atuin_up_armed ]]; then
@@ -750,6 +739,7 @@ if command -v atuin >/dev/null 2>&1; then
     fi
   }
   zle -N _atuin_up_or_search
+  ZSH_AUTOSUGGEST_CLEAR_WIDGETS+=(_atuin_up_or_search)
   # Both the normal and the application-cursor-mode Up sequence, since atuin's
   # init used to claim '^[OA' too and nothing else binds it.
   bindkey -M emacs '^[[A' _atuin_up_or_search

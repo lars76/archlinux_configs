@@ -1,72 +1,41 @@
 {
-  "model": "opus[1m]",
   "fallbackModel": [
-    "opus",
-    "sonnet[1m]"
+    "claude-opus-5",
+    "sonnet"
   ],
-  "effortLevel": "high",
-  "alwaysThinkingEnabled": true,
   "showThinkingSummaries": true,
-
   "permissions": {
     "allow": [
-      "WebFetch",
-      "Bash(~/.claude/codex-ask.sh:*)",
-      "Bash(~/.claude/gemini-ask.sh:*)",
-      "Bash(touch ~/.cache/claude-no-draft-check-*)",
-      "Bash(rm -f ~/.cache/claude-no-draft-check-*)"
-    ],
-    "defaultMode": "auto"
+      "WebFetch"
+    ]
   },
-
   "tui": "fullscreen",
   "theme": "custom:catppuccin-mocha",
-  "editorMode": "normal",
   "statusLine": {
     "type": "command",
     "command": "__HOME__/.claude/statusline.sh",
     "refreshInterval": 5
   },
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 __HOME__/.claude/draft-check.py"
-          }
-        ]
-      }
-    ],
-    "SessionEnd": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -c 'import json,pathlib,sys; s=str(json.load(sys.stdin).get(\"session_id\") or \"\"); s and (pathlib.Path.home()/\".cache\"/(\"claude-no-draft-check-\"+s)).unlink(missing_ok=True)'"
-          }
-        ]
-      }
-    ]
-  },
   "spinnerTipsEnabled": false,
   "preferredNotifChannel": "kitty",
   "autoMemoryEnabled": false,
-
-  "attribution": {
-    "commit": "",
-    "pr": ""
-  },
-
+  "maxProseWidth": 100,
+  "timeFormat": "24-hour",
+  "attribution": false,
   "enabledPlugins": {
-    "pyright-lsp@claude-plugins-official": true,
-    "clangd-lsp@claude-plugins-official": true
+    "basedpyright@claude-code-lsps": true,
+    "clangd-lsp@claude-plugins-official": true,
+    "pyright-lsp@claude-plugins-official": false
   },
-
+  "extraKnownMarketplaces": {
+    "claude-code-lsps": {
+      "source": {
+        "source": "github",
+        "repo": "Piebald-AI/claude-code-lsps"
+      }
+    }
+  },
   "cleanupPeriodDays": 365,
-  "autoUpdatesChannel": "latest",
-
   "skipWorkflowUsageWarning": true,
   "skipAutoPermissionPrompt": true
 }

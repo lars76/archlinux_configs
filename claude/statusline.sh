@@ -48,8 +48,9 @@
 # The two rows divide the work. A 5-hour window is short enough that its average
 # IS recent, so its projection responds within the hour — that is the row that
 # answers "is my cut landing". The weekly one is the slow strategic number and
-# lags a change of habit by design. That split is why nothing here is stored: no
-# trailing window, no history, nothing to synchronise between machines.
+# lags a change of habit by design. That split is why only the 5-hour row keeps
+# a short history, for its half-hour projection, and nothing is synchronised
+# between machines.
 #
 # Colour marks two facts that are allowed to disagree, and keeps them apart. The
 # percentage carries level, which is about headroom; "ends" carries trajectory.
@@ -129,30 +130,12 @@
 # it exists to keep instant.
 #
 # Forks jq once per refresh, and curl at most once every five minutes — every
-# thirty seconds while an attempt is failing, so a blip at startup heals on the
-# next refresh instead of leaving five minutes of something older on screen.
+# thirty seconds while the network is failing, so a blip at startup heals on the
+# next refresh instead of leaving five minutes of something older on screen. A
+# refusal from the server waits for its Retry-After, five minutes without one.
 # Times come from zsh/datetime's strftime builtin rather than date(1), which
 # also sidesteps the GNU/BSD -d-vs--r split; arithmetic is zsh's own floating
 # point.
-#
-# Codex reports its own limits, and none of the three sources above carries
-# them. There is no endpoint and no subcommand: they exist only inside its
-# session rollouts, in the last token_count event of the newest file under
-# ~/.codex/sessions. A reading therefore refreshes when Codex runs and at no
-# other time, which is why the hour-old rule is not applied to those rows.
-# Nothing can be polled, so an old reading is the only reading there will be
-# until the next run, and it is still sound for the reason the merge above
-# already relies on: utilization only rises inside a window, so a stale figure
-# is a lower bound rather than a wrong one. The reset test alone decides, and a
-# row whose window has rolled over vanishes rather than describing a budget that
-# no longer exists.
-#
-# Those rollouts are also why codex-ask.sh does not pass --ephemeral. The flag
-# suppresses the session file, and with it every trace of what the run spent.
-#
-# Which windows exist is read rather than assumed. The field named primary has
-# been the weekly one on every rollout observed, with secondary null, so the
-# label comes from window_minutes and both slots are walked.
 #
 # Requires: zsh 5.x, jq. curl only for the usage endpoint, without which the
 # limits fall back to stdin's two windows. Portable across Linux and macOS.
@@ -187,13 +170,12 @@ USAGE_URL='https://api.anthropic.com/api/oauth/usage'
 FETCH_TTL=300       # seconds before a cached response is polled again
 RETRY_TTL=30        # floor between attempts while one keeps failing
 MAX_AGE=3600        # seconds a reading may lag and still be worth showing
-
-# CODEX_HOME relocates the whole directory, so it is what decides where the
-# rollouts are. ~/.codex is only its default, and hardcoding that would leave
-# the row permanently blank on a box that sets it.
-CODEX_SESSIONS=${CODEX_HOME:-$HOME/.codex}/sessions
-CODEX_TAIL=300000   # bytes off the end of a rollout searched for token_count
-CODEX_SCAN=8        # rollouts walked back before giving up on finding one
+BACKOFF=300
+BACKOFF_MAX=3600
+LOCK_TTL=120
+CRED_TIMEOUT=60
+RECENT=1800
+RECENT_MIN=600
 
 # Catppuccin Mocha, to match kitty and vim. Peach has no slot among the ANSI 16,
 # so the palette is only exact under truecolor; elsewhere fall back to the
@@ -219,7 +201,8 @@ IFS= read -rd '' input
 # ─── usage endpoint ──────────────────────────────────────────────────────────
 # The throttle is keyed on the age of the cache rather than of the attempt, so
 # only a stale cache justifies a request: a success buys FETCH_TTL of quiet, a
-# failure leaves the cache stale and comes back around in RETRY_TTL. The marker
+# failure to connect leaves the cache stale and comes back around in RETRY_TTL,
+# and a refusal holds every session off until the server's Retry-After. The marker
 # is what stops a dead network turning every refresh into a round trip, and it is
 # shared rather than keyed on session_id — the usage it describes is account-wide,
 # so concurrent sessions should pool one poll rather than each run their own.
@@ -242,7 +225,17 @@ IFS= read -rd '' input
 cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/claude-statusline
 cache=$cache_dir/usage.json
 marker=$cache_dir/.attempt
+backoff_file=$cache_dir/.backoff
+lock=$cache_dir/.poll.lock
 pub_file=$cache_dir/stdin.json
+hist_file=$cache_dir/history5
+turn_last=$cache_dir/turns.last
+# Data for fitting a usage forecast later: one file per host and month, so two
+# machines on one account never write the same file and a sync never merges.
+log_dir=${XDG_DATA_HOME:-$HOME/.local/share}/claude-statusline
+strftime -s month '%Y-%m' $EPOCHSECONDS
+poll_log=$log_dir/polls-${HOST%%.*}-$month.jsonl
+turn_log=$log_dir/turns-${HOST%%.*}-$month.jsonl
 
 mtime() {  # REPLY = mtime of $1, or 0 when it does not exist
   local -a st
@@ -252,9 +245,19 @@ mtime() {  # REPLY = mtime of $1, or 0 when it does not exist
 
 mtime $cache;  integer api_age=$(( EPOCHSECONDS - REPLY ))
 mtime $marker; integer since_try=$(( EPOCHSECONDS - REPLY ))
+integer hold_until=0
+if [[ -r $backoff_file ]]; then
+  hold=$(<$backoff_file)
+  [[ $hold == <-> ]] && hold_until=$hold
+fi
 
-if (( api_age > FETCH_TTL && since_try > RETRY_TTL )); then
+if (( api_age > FETCH_TTL && since_try > RETRY_TTL && EPOCHSECONDS >= hold_until )); then
   mkdir -p -- $cache_dir 2>/dev/null
+  mtime $lock
+  (( REPLY && EPOCHSECONDS - REPLY > LOCK_TTL )) && rmdir -- $lock 2>/dev/null
+fi
+if (( api_age > FETCH_TTL && since_try > RETRY_TTL && EPOCHSECONDS >= hold_until )) &&
+   mkdir -- $lock 2>/dev/null; then
   : >| $marker 2>/dev/null
   {
     # The same JSON lives at a different address per OS: Linux writes it to
@@ -264,7 +267,10 @@ if (( api_age > FETCH_TTL && since_try > RETRY_TTL )); then
     if [[ -r $HOME/.claude/.credentials.json ]]; then
       creds_json=$(<$HOME/.claude/.credentials.json)
     elif [[ $OSTYPE == darwin* ]]; then
-      creds_json=$(security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null)
+      coproc security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null
+      integer spid=$!
+      IFS= read -r -t $CRED_TIMEOUT -p creds_json || creds_json=''
+      kill $spid 2>/dev/null
     else
       creds_json=''
     fi
@@ -274,100 +280,40 @@ if (( api_age > FETCH_TTL && since_try > RETRY_TTL )); then
     tok=${creds%%$'\t'*} exp=${creds##*$'\t'}
     if [[ -n $tok ]] && (( exp > EPOCHSECONDS )); then
       # $$-suffixed: the marker makes an overlap unlikely, not impossible.
-      tmp=$cache.$$.tmp
-      if curl -sS --fail --max-time 10 \
-           -H "Authorization: Bearer $tok" \
-           -H 'Content-Type: application/json' \
-           -o $tmp -- $USAGE_URL; then
+      tmp=$cache.$$.tmp hdr=$cache.$$.hdr
+      code=$(curl -sS --max-time 10 -D $hdr -w '%{http_code}' \
+                  -H "Authorization: Bearer $tok" \
+                  -H 'Content-Type: application/json' \
+                  -o $tmp -- $USAGE_URL 2>/dev/null)
+      if [[ $code == 200 ]] && jq -e 'type == "object"' $tmp >/dev/null 2>&1; then
         mv -f -- $tmp $cache
-      else
-        rm -f -- $tmp
+        rm -f -- $backoff_file
+        # Every poll, unchanged or not: a repeat says the value held.
+        mkdir -p -- $log_dir
+        jq -c --argjson t $EPOCHSECONDS --arg host ${HOST%%.*} \
+           '{t: $t, host: $host, limits: [.limits[]? | del(.severity, .group)],
+             shares: .weekly_scoped_shares, credits: .extra_usage.used_credits}' \
+           $cache >> $poll_log
+      elif [[ $code == <100-599> ]]; then
+        integer hold=BACKOFF
+        [[ $code == 401 ]] && hold=BACKOFF_MAX
+        for l in ${(f)"$(<$hdr)"}; do
+          [[ ${(L)l} == retry-after:* ]] || continue
+          l=${${l#*:}//[^0-9]/}
+          [[ -n $l ]] && (( l > 0 )) && hold=l
+        done
+        (( hold > BACKOFF_MAX )) && hold=BACKOFF_MAX
+        print -r -- $(( EPOCHSECONDS + hold )) >| $backoff_file
       fi
+      rm -f -- $tmp $hdr
     fi
+    rmdir -- $lock
   } >/dev/null 2>&1 </dev/null &!
 fi
 
 api='null'
 [[ -r $cache ]] && api=$(<$cache)
 [[ -n $api ]] || api='null'
-
-# ─── codex rollouts ──────────────────────────────────────────────────────────
-# Keyed on the newest rollout's mtime rather than on a clock, because the file
-# only changes when Codex runs and re-reading an unchanged one cannot say
-# anything new. A refresh that finds nothing newer costs one glob and one read
-# of a small cache, which is what keeps this off the five-second path.
-#
-# The extraction is bounded to the tail. Rollouts reach a megabyte and the whole
-# transcript is in them; only the last token_count is wanted, and reading the
-# rest to find it would put the cost back.
-#
-# That the attempt happened is recorded by a marker of its own, not by the
-# cache, because the two are different facts and folding them together cost a
-# reading. About one rollout in twenty carries no token_count at all, and not
-# from a crash: a complete run that simply never emitted the event. Writing that
-# empty result into the cache did mark the attempt, but it also destroyed a
-# perfectly good earlier figure describing a window that had not reset, and gaps
-# between Codex runs here reach three weeks. The row went blank while a valid
-# lower bound sat one file further back. So the cache now receives readings
-# only, and a fruitless extraction moves nothing.
-#
-# For the same reason the scan walks back instead of giving up on the newest
-# file, and CODEX_SCAN bounds how far, so a run of eventless rollouts cannot
-# turn one refresh into a directory crawl.
-#
-# Finding no token_count and finding one that reports no limits are opposite
-# facts and are treated as such. The first is absence of evidence and the scan
-# continues past it. The second is evidence of absence — the plan has no limits
-# to report — and it is cached like any other reading, which is what still lets
-# the row disappear when a plan lapses rather than showing last week's number.
-#
-# grep -a because a rollout embeds whatever the tools it ran printed. None here
-# contains a NUL today, but one byte of it anywhere in the slice would make grep
-# report a binary match and print nothing, and the reading would vanish with no
-# error to say why. GNU and BSD grep both take the flag.
-#
-# The comparison admits equality because both sides are whole seconds. A rollout
-# whose final event lands in the same second as the attempt that read it would
-# otherwise be pinned out of consideration permanently, neither mtime ever
-# moving again. Equality costs at most one extra extraction inside that second.
-
-codex_cache=$cache_dir/codex.json
-codex_marker=$cache_dir/.codex_attempt
-codex_rolls=( $CODEX_SESSIONS/**/rollout-*.jsonl(Nom) )
-
-if (( $#codex_rolls )); then
-  mtime $codex_rolls[1]; integer roll_at=$REPLY
-  mtime $codex_marker;   integer tried_at=$REPLY
-  if (( roll_at >= tried_at )); then
-    mkdir -p -- $cache_dir 2>/dev/null
-    : >| $codex_marker 2>/dev/null
-    ctmp=$codex_cache.$$.tmp
-    integer scanned=0
-    for roll in $codex_rolls; do
-      (( ++scanned > CODEX_SCAN )) && break
-      evt=$(tail -c $CODEX_TAIL -- $roll | grep -a '"token_count"' | tail -1)
-      [[ -n $evt ]] || continue
-      if print -r -- $evt | jq -c '.payload.rate_limits // null' >| $ctmp 2>/dev/null \
-         && [[ -s $ctmp ]]; then
-        mv -f -- $ctmp $codex_cache 2>/dev/null
-      fi
-      break
-    done
-    rm -f -- $ctmp 2>/dev/null
-  fi
-fi
-
-# Gated on the rollouts still being there, because the cache outlives them. A
-# reading is evidence about a budget, and once the thing that produced it has
-# been uninstalled there is no budget left to describe — without this the row
-# would survive the removal of ~/.codex and sit there until its window happened
-# to roll over, which is up to a week of reporting a quota that is not yours to
-# spend. Cheap, since the glob has already been done.
-codex_rl='null'
-if (( $#codex_rolls )); then
-  [[ -r $codex_cache ]] && codex_rl=$(<$codex_cache)
-  [[ -n $codex_rl ]] || codex_rl='null'
-fi
 
 # --rawfile with fromjson? rather than --slurpfile: a half-written ~/.claude.json
 # would otherwise fail the one jq invocation the whole line depends on.
@@ -390,15 +336,15 @@ pub='null'
 # endpoint sources alone — but through the same merge as the other rows, so a
 # reset Fable window drops out exactly like a reset five-hour one.
 
-dir=$PWD ctx=0 model='' effort=''
+dir=$PWD ctx=-1 model='' effort=''
 five_pct=-1 five_reset=0 week_pct=-1 week_reset=0
 scoped_names=() scoped_pcts=() scoped_resets=()
-codex_names=() codex_pcts=() codex_resets=() codex_windows=()
 publish=''
+xu_used=0 xu_limit=0 xu_cur='' cache_cold=0 cache_tok=0
 
-assigns=$(jq -r --argjson api "$api" --rawfile cc $cc_file --argjson pub "$pub" \
+assigns=$(jq -r --arg api "$api" --rawfile cc $cc_file --arg pub "$pub" \
              --argjson now $EPOCHSECONDS --argjson api_age $api_age \
-             --argjson max_age $MAX_AGE --argjson codex "$codex_rl" '
+             --argjson max_age $MAX_AGE '
   # Round, do not truncate: stdin holds Math.round of the same instant, and
   # truncating strands the two a second apart whenever the fraction is past half.
   # capture emits nothing when there is no fraction, which // absorbs.
@@ -426,24 +372,21 @@ assigns=$(jq -r --argjson api "$api" --rawfile cc $cc_file --argjson pub "$pub" 
   # observation into a fresh-looking one, which is the whole reason stdin needed
   # a timestamp in the first place.
   #
-  # Rising percentage or a later window means ours is newer. The stale-and-
-  # different branch is for an account switch, where the new figure can be lower
-  # than the one it replaces; requiring a difference keeps it from re-stamping.
+  # Rising percentage or a later window means ours is newer. Nothing else is:
+  # the frozen stdin of an idle session can be lower than what another one was
+  # told since, and stamping it would revive an old reading.
   def better($stored; $mine):
       if   $mine   == null                   then $stored
       elif $stored == null                   then $mine + {t: $now}
       elif $mine.r > $stored.r + 60          then $mine + {t: $now}
       elif $stored.r > $mine.r + 60          then $stored
       elif $mine.p > $stored.p               then $mine + {t: $now}
-      elif ($now - $stored.t) > $max_age
-           and ($mine.p != $stored.p or $mine.r != $stored.r)
-                                             then $mine + {t: $now}
       else $stored
       end;
 
   . as $in
   | ($in.rate_limits // {}) as $rl
-  | ($api // {})           as $a
+  | ($api | fromjson? // {}) as $a
   | ($cc | fromjson? // {}) as $j
 
   # Context stays on used_percentage rather than being recomputed from the token
@@ -463,7 +406,7 @@ assigns=$(jq -r --argjson api "$api" --rawfile cc $cc_file --argjson pub "$pub" 
   # out of that rather than off stdin directly — which is what gives the reading
   # an age, and lets a session that has been sitting idle show what an active
   # one on the same machine was told.
-  | ($pub // {}) as $p0
+  | ($pub | fromjson? // {}) as $p0
   | better($p0.five_hour;
            (if $rl.five_hour.used_percentage == null then null
             else {p: $rl.five_hour.used_percentage, r: ($rl.five_hour.resets_at // 0)} end)) as $pub5
@@ -477,48 +420,33 @@ assigns=$(jq -r --argjson api "$api" --rawfile cc $cc_file --argjson pub "$pub" 
       (if $pub5 == null then null
        else {p: $pub5.p, r: $pub5.r, age: ($now - $pub5.t)} end),
       (if $a.five_hour.utilization == null then null
-       else {p: $a.five_hour.utilization, r: ($a.five_hour.resets_at | iso), age: $api_age} end),
+       else {p: ($a.five_hour.utilization_precise // $a.five_hour.utilization), r: ($a.five_hour.resets_at | iso), age: $api_age} end),
       (if $cu.five_hour.utilization == null then null
-       else {p: $cu.five_hour.utilization, r: ($cu.five_hour.resets_at | iso), age: $c_age} end)
+       else {p: ($cu.five_hour.utilization_precise // $cu.five_hour.utilization), r: ($cu.five_hour.resets_at | iso), age: $c_age} end)
     ]) as $five
   | merge([
       (if $pub7 == null then null
        else {p: $pub7.p, r: $pub7.r, age: ($now - $pub7.t)} end),
       (if $a.seven_day.utilization == null then null
-       else {p: $a.seven_day.utilization, r: ($a.seven_day.resets_at | iso), age: $api_age} end),
+       else {p: ($a.seven_day.utilization_precise // $a.seven_day.utilization), r: ($a.seven_day.resets_at | iso), age: $api_age} end),
       (if $cu.seven_day.utilization == null then null
-       else {p: $cu.seven_day.utilization, r: ($cu.seven_day.resets_at | iso), age: $c_age} end)
+       else {p: ($cu.seven_day.utilization_precise // $cu.seven_day.utilization), r: ($cu.seven_day.resets_at | iso), age: $c_age} end)
     ]) as $week
 
   # group_by sorts by the key, so the rows keep their order between renders.
   | ( [ ($a.limits[]?  | select(.kind == "weekly_scoped" and .percent != null)
-         | {n: (.scope.model.display_name // "?"), p: .percent, r: (.resets_at | iso), age: $api_age}),
+         | {n: (.scope.model.display_name // "?"), p: (.percent_precise // .percent), r: (.resets_at | iso), age: $api_age}),
         ($cu.limits[]? | select(.kind == "weekly_scoped" and .percent != null)
-         | {n: (.scope.model.display_name // "?"), p: .percent, r: (.resets_at | iso), age: $c_age}) ]
+         | {n: (.scope.model.display_name // "?"), p: (.percent_precise // .percent), r: (.resets_at | iso), age: $c_age}) ]
       | group_by(.n)
       | map({n: .[0].n} + merge(.))
       | map(select(.p >= 0)) ) as $sc
 
-  # Codex, from the rollout alone and deliberately without the age test the
-  # merge above applies: nothing polls this, so the only question left worth
-  # asking is whether the window is still open. Both slots are walked and the
-  # label derived from the window, since which slot holds which is not fixed.
-  | ( [ ($codex // {}) | (.primary, .secondary)
-        | select(type == "object" and .used_percent != null and .window_minutes != null)
-        | {n: (.window_minutes as $m
-               | if   $m == 300        then "Codex 5h"
-                 elif $m == 10080      then "Codex 7d"
-                 elif ($m % 1440) == 0 then "Codex " + (($m / 1440) | tostring) + "d"
-                 elif ($m % 60) == 0   then "Codex " + (($m / 60)   | tostring) + "h"
-                 else                       "Codex " + ($m          | tostring) + "m"
-                 end),
-           p: .used_percent,
-           r: (.resets_at // 0),
-           w: (.window_minutes * 60)}
-        | select(.r > $now) ] ) as $cx
+  | (if $api_age <= $max_age and $a.spend.enabled == true then $a.spend else null end) as $sp
+  | ($in.prompt_cache // {}) as $pc
 
   | @sh "dir=\($in.workspace.current_dir // "?")",
-    @sh "ctx=\($in.context_window.used_percentage // 0)",
+    @sh "ctx=\($in.context_window.used_percentage // -1)",
     @sh "model=\($in.model.display_name // "")",
     @sh "effort=\($in.effort.level // "")",
     @sh "five_pct=\($five.p)",
@@ -528,11 +456,23 @@ assigns=$(jq -r --argjson api "$api" --rawfile cc $cc_file --argjson pub "$pub" 
     "scoped_names=("   + ([$sc[].n] | map(@sh)      | join(" ")) + ")",
     "scoped_pcts=("    + ([$sc[].p] | map(tostring) | join(" ")) + ")",
     "scoped_resets=("  + ([$sc[].r] | map(tostring) | join(" ")) + ")",
-    "codex_names=("    + ([$cx[].n] | map(@sh)      | join(" ")) + ")",
-    "codex_pcts=("     + ([$cx[].p] | map(tostring) | join(" ")) + ")",
-    "codex_resets=("   + ([$cx[].r] | map(tostring) | join(" ")) + ")",
-    "codex_windows=("  + ([$cx[].w] | map(tostring) | join(" ")) + ")",
-    @sh "publish=\($newpub | if . == null then "" else tojson end)"
+    @sh "xu_used=\(if $sp == null then 0 else $sp.used.amount_minor / pow(10; $sp.used.exponent) end)",
+    @sh "xu_limit=\(if $sp == null then 0 else $sp.limit.amount_minor / pow(10; $sp.limit.exponent) end)",
+    @sh "xu_cur=\($sp.used.currency // "")",
+    @sh "cache_cold=\(if $pc.warm == false and ($pc.recache_tokens_if_cold // 0) > 0 then 1 else 0 end)",
+    @sh "cache_tok=\($pc.recache_tokens_if_cold // 0)",
+    @sh "publish=\($newpub | if . == null then "" else tojson end)",
+    # What this session was told after its last request. Only the fields in
+    # key decide whether it is new: prompt_cache can change with no request.
+    @sh "turn_sid=\($in.session_id // "")",
+    @sh "turn_key=\({cost: $in.cost.total_cost_usd, usage: $in.context_window.current_usage,
+                     limits: $in.rate_limits} | tojson)",
+    @sh "turn=\({sid: $in.session_id, model: $in.model.id, cost: $in.cost.total_cost_usd,
+                 api_ms: $in.cost.total_api_duration_ms,
+                 in_total: $in.context_window.total_input_tokens,
+                 out_total: $in.context_window.total_output_tokens,
+                 usage: $in.context_window.current_usage, limits: $in.rate_limits,
+                 cache: $in.prompt_cache} | with_entries(select(.value != null)) | tojson)"
 ' <<< $input 2>/dev/null) && eval "$assigns"
 
 # Only when something moved, so the file keeps the time of the last real
@@ -549,6 +489,60 @@ if [[ -n $publish ]]; then
   fi
 fi
 
+typeset -F recent=-1 anchor_p=-1
+integer anchor_t=0
+if (( five_pct >= 0 && five_reset > EPOCHSECONDS )); then
+  hist=() keep=() last_p=''
+  [[ -r $hist_file ]] && hist=( ${(f)"$(<$hist_file)"} )
+  for h in $hist; do
+    parts=( ${=h} )
+    (( $#parts == 3 )) || continue
+    (( parts[3] >= five_reset - 60 && parts[3] <= five_reset + 60 )) || continue
+    keep+=( $h )
+    last_p=$parts[2]
+    if (( parts[1] <= EPOCHSECONDS - RECENT )); then
+      anchor_t=$(( EPOCHSECONDS - RECENT )) anchor_p=$parts[2]
+    elif (( anchor_p < 0 )); then
+      anchor_t=$parts[1] anchor_p=$parts[2]
+    fi
+  done
+  if [[ $last_p != $five_pct ]]; then
+    keep+=( "$EPOCHSECONDS $five_pct $five_reset" )
+  fi
+  if [[ $last_p != $five_pct || $#keep != $#hist ]]; then
+    mkdir -p -- $cache_dir 2>/dev/null
+    tmp=$hist_file.$$.tmp
+    if print -rl -- $keep >| $tmp 2>/dev/null; then
+      mv -f -- $tmp $hist_file 2>/dev/null || rm -f -- $tmp 2>/dev/null
+    else
+      rm -f -- $tmp 2>/dev/null
+    fi
+  fi
+  if (( anchor_p >= 0 && EPOCHSECONDS - anchor_t >= RECENT_MIN )); then
+    typeset -F rate=$(( (five_pct - anchor_p) / (EPOCHSECONDS - anchor_t) ))
+    (( rate < 0 )) && rate=0
+    recent=$(( five_pct + rate * (five_reset - EPOCHSECONDS) ))
+  fi
+fi
+
+# One line per session per change of its key, which in practice is one per
+# request. turns.last keeps each session's last key, capped at 50 sessions.
+if [[ -n $turn_sid && $turn != '{}' ]]; then
+  seen=()
+  [[ -r $turn_last ]] && seen=( ${(f)"$(<$turn_last)"} )
+  if (( ! ${seen[(Ie)$turn_sid $turn_key]} )); then
+    mkdir -p -- $log_dir $cache_dir 2>/dev/null
+    print -r -- "{\"t\":$EPOCHSECONDS,\"host\":\"${HOST%%.*}\",${turn#\{}" >> $turn_log 2>/dev/null
+    seen=( "$turn_sid $turn_key" ${seen:#$turn_sid *} )
+    tmp=$turn_last.$$.tmp
+    if print -rl -- ${seen[1,50]} >| $tmp 2>/dev/null; then
+      mv -f -- $tmp $turn_last 2>/dev/null || rm -f -- $tmp 2>/dev/null
+    else
+      rm -f -- $tmp 2>/dev/null
+    fi
+  fi
+fi
+
 # ─── geometry ────────────────────────────────────────────────────────────────
 # The label column has to clear the widest scoped label ("Fable 7d:"); the bar
 # takes what the terminal can spare, in steps of five so a cell stays a round
@@ -558,20 +552,16 @@ integer LBL_W=10
 for n in $scoped_names; do
   (( ${#n} + 5 > LBL_W )) && LBL_W=$(( ${#n} + 5 ))
 done
-# Codex labels arrive complete, so they need the colon and the gap and nothing
-# else. "Codex 7d" lands exactly on the default width; a longer window name must
-# still be able to widen the column rather than push the grid out of line.
-for n in $codex_names; do
-  (( ${#n} + 2 > LBL_W )) && LBL_W=$(( ${#n} + 2 ))
-done
 
 # Everything but the bar costs LBL_W + 38 columns: three gaps of three, four
 # for the percent, "reset " and a nine-wide stamp, then "ends " and up to five
 # for its value. Giving the bar less than it wants beats wrapping a five-row
-# block, so the floor is coarse rather than wide.
-integer BAR_W=10 cols=${COLUMNS:-0}
+# block, so the floor is coarse rather than wide. Claude Code cuts a line that
+# comes within four columns of the edge, so those four are spent too.
+integer BAR_W=10 cols=${COLUMNS:-0} fixed=42
+(( recent >= 0 )) && fixed+=15
 if (( cols > 0 )); then
-  (( BAR_W = (cols - 38 - LBL_W) / 5 * 5 ))
+  (( BAR_W = (cols - fixed - LBL_W) / 5 * 5 ))
   (( BAR_W < 5 ))  && BAR_W=5
   (( BAR_W > 40 )) && BAR_W=40
 fi
@@ -670,21 +660,22 @@ proj_fmt() {
 
 # One row of the grid: label, shaded bar, right-aligned percent in level colour.
 #
-# Whole numbers. Nothing upstream carries a tenth to print: the rate-limit
-# headers report two decimals of a fraction — a header of 0.07 is where the
-# 7.000000000000001 in stdin.json comes from — the usage endpoint sends integers,
-# and the context percentage is a whole number too. A decimal on any of them
-# would be a digit that could only ever be zero.
+# Whole numbers. The sources carry a tenth at most: the rate-limit headers report
+# two decimals of a fraction — a header of 0.07 is where the 7.000000000000001 in
+# stdin.json comes from — and the usage endpoint's *_precise fields one decimal.
+# The integer fields beside those are rounded up, which is why the projection
+# reads the precise ones, but a tenth is not worth a column of the grid.
 #
 # Three wide, so 7, 49 and 100 all end on the same column and the per-cent signs
 # line up down the block. That is also three columns narrower than a tenth would
 # need, which is three more cells of bar, and it pulls the number back toward the
 # bar it belongs to rather than leaving it adrift in whitespace.
 row() {
-  local lbl=$1 pct_str c b
+  local lbl=$1 pct_str c b r
   local -F p=$2
   printf -v pct_str '%3.0f%%' $p
-  level $p; c=$REPLY
+  printf -v r '%.0f' $p
+  level $r; c=$REPLY
   bar   $p; b=$REPLY
   printf -v REPLY '%s%-*s%s%s   %s%s%s' $dim $LBL_W $lbl $off $b $c $pct_str $off
 }
@@ -694,7 +685,7 @@ row() {
 # response.
 limit_row() {
   local lbl=$1 line pv pc ps padded
-  local -F p=$2
+  local -F p=$2 rp=${5:--1}
   local -i rst=$3 len=$4
   (( p >= 0 )) || return 1
   row $lbl $p
@@ -708,6 +699,11 @@ limit_row() {
       # do not carry invisible trailing whitespace.
       stamp $rst; printf -v padded '%-9s' $REPLY
       line+="   ${dim}reset${off} ${padded}   ${dim}ends${off} ${pc}${ps}${off}"
+      if (( rp >= 0 )); then
+        proj_heat $rp; pc=$REPLY
+        proj_fmt  $rp; ps=$REPLY
+        line+="   ${dim}recent${off} ${pc}${ps}${off}"
+      fi
     else
       stamp $rst
       line+="   ${dim}reset${off} ${REPLY}"
@@ -723,8 +719,13 @@ pretty_dir=${dir/#$HOME/\~}
 
 printf -v out '%s%-*s%s%s' $dim $LBL_W 'Path:' $off $pretty_dir
 
-row 'Context:' $ctx
-out+=$'\n'$REPLY
+if (( ctx >= 0 )); then
+  row 'Context:' $ctx
+  out+=$'\n'$REPLY
+else
+  printf -v REPLY '%s%-*s%s' $dim $LBL_W 'Context:' $off
+  out+=$'\n'$REPLY
+fi
 # The context window belongs to the active model, so the model names itself here
 # rather than spending a row of its own.
 if [[ -n $model ]]; then
@@ -732,7 +733,7 @@ if [[ -n $model ]]; then
   [[ -n $effort ]] && out+=" ${dim}($effort)${off}"
 fi
 
-limit_row '5-hour:' $five_pct $five_reset $FIVE_HOUR && out+=$'\n'$REPLY
+limit_row '5-hour:' $five_pct $five_reset $FIVE_HOUR $recent && out+=$'\n'$REPLY
 limit_row 'Weekly:' $week_pct $week_reset $ONE_WEEK  && out+=$'\n'$REPLY
 
 # Scoped weekly caps run alongside the overall one rather than replacing it:
@@ -745,12 +746,30 @@ for (( i = 1; i <= $#scoped_names; i++ )); do
     && out+=$'\n'$REPLY
 done
 
-# Codex last, and carrying its own window length rather than $ONE_WEEK: the
-# rows above are all Anthropic budgets, this one is a separate account that no
-# amount of Claude usage can move, and its windows are whatever it reports.
-for (( i = 1; i <= $#codex_names; i++ )); do
-  limit_row "$codex_names[i]:" $codex_pcts[i] $codex_resets[i] $codex_windows[i] \
-    && out+=$'\n'$REPLY
+integer at_cap=0
+for p in $five_pct $week_pct $scoped_pcts; do
+  (( p >= 100 )) && at_cap=1
 done
+if (( xu_limit > 0 && (xu_used > 0 || at_cap) )); then
+  case $xu_cur in
+    EUR) sym='€' ;;
+    USD) sym='$' ;;
+    GBP) sym='£' ;;
+    *)   sym="$xu_cur " ;;
+  esac
+  row 'Extra:' $(( 100.0 * xu_used / xu_limit ))
+  printf -v xu_str '%s%.2f of %s%.2f' $sym $xu_used $sym $xu_limit
+  out+=$'\n'$REPLY"   ${dim}spent${off} ${xu_str}"
+fi
+
+if (( cache_cold )); then
+  if   (( cache_tok >= 1000000 )); then printf -v tok_str '%.1fM' $(( cache_tok / 1e6 ))
+  elif (( cache_tok >= 1000 ));    then printf -v tok_str '%.0fk' $(( cache_tok / 1e3 ))
+  else                                  tok_str=$cache_tok
+  fi
+  printf -v REPLY '%s%-*s%s%scold%s   %snext message re-caches%s %s tokens' \
+    $dim $LBL_W 'Cache:' $off $PEACH $off $dim $off $tok_str
+  out+=$'\n'$REPLY
+fi
 
 print -rn -- $out

@@ -25,8 +25,8 @@ gui:
       - '#f38ba8'
     defaultFgColor:
       - '#cdd6f4'
-  authorColors:
-    '*': '#b4befe'
+    authorColors:
+      '*': '#b4befe'
   nerdFontsVersion: ""
   showIcons: false
   border: rounded
@@ -50,3 +50,6 @@ git:
 
 os:
   editPreset: vim
+
+update:
+  method: never
